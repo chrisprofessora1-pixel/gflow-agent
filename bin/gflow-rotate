@@ -1,0 +1,1138 @@
+#!/usr/bin/env python3
+"""gflow-rotate: roda o gflow trocando de perfil quando a conta falha ou trava.
+
+Uso:
+    gflow-rotate image t2i "uma praia ao amanhecer" --aspect 9:16 --json
+    gflow-rotate video t2v "..." --max-credits 30 --json
+    gflow-rotate --status
+    gflow-rotate --reset
+
+O comando repassa tudo para o gflow e acrescenta --profile na conta escolhida.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+APP = "gflow-rotate"
+VERSION = "1.0.0"
+
+DEFAULT_CONFIG = {
+    "version": 1,
+    "profiles": [],
+    "min_credits": 1,
+    "preflight": True,
+    "timeouts": {"image": 420, "video": 1800, "other": 900},
+    "cooldowns": {
+        "credits": 21600,
+        "auth": 600,
+        "waf": 1800,
+        "rate_limit": 900,
+        "locked": 60,
+        "default": 900,
+    },
+}
+
+TOP_LEVEL = {
+    "audio", "auth", "cancel", "capabilities", "character", "config", "credits",
+    "data", "docs", "doctor", "download", "feedback", "generations", "image",
+    "instructions", "mcp", "media", "models", "movie", "project", "run", "scene",
+    "serve", "telemetry", "tools", "update", "video", "voice",
+}
+
+VIDEO_GENERATION = {"t2v", "i2v", "r2v"}
+
+# Falhas de imagem em que vale a pena tentar outra conta.
+IMAGE_ROTATE_CODES = {
+    1, 3, 4, 6, 7, 8, 9, 10, 11, 15, 16, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    33, 34, 35, 36, 37, 38, 39,
+}
+
+# Falhas de vídeo em que nada foi cobrado, então é seguro tentar outra conta.
+VIDEO_ROTATE_CODES = {3, 4, 8, 10, 11, 15, 25, 28, 31, 37, 38, 39}
+
+FATAL_CLASSES = {
+    "BadParameterError",
+    "ConfigurationError",
+    "ContentPolicyError",
+    "ModelModeIncompatibilityError",
+    "VideoModelSelectionError",
+    "CreditCapExceededError",
+    "UploadConsentRequiredError",
+    "ReferenceNotFoundError",
+    "SecurityError",
+    "TaskCancelledError",
+    "TaskNotFoundError",
+    "CharacterNotFoundError",
+    "SceneConcatError",
+    "VideoAssemblyError",
+    "FrameExtractionError",
+    "VideoProcessingError",
+}
+
+ROTATE_CLASSES = {
+    "InsufficientCreditsError",
+    "ProviderCreditsError",
+    "RateLimitError",
+    "AuthExpiredError",
+    "AuthMissingError",
+    "ProfileLockedError",
+    "FlowAccountChooserError",
+    "FlowAccessUnavailableError",
+    "WafRejectionError",
+    "BrowserSessionClosedError",
+    "FlowAgentUiError",
+    "FlowAppError",
+    "TransportTimeoutError",
+    "NetworkError",
+    "MediaDownloadError",
+    "RelaunchFailed",
+    "RpcResponseUnavailableError",
+    "WireFormatError",
+    "FlowHostMigratedError",
+}
+
+RECONCILE_CLASSES = {
+    "BatchPartialError",
+    "BatchIntegrityError",
+    "ChainPartialError",
+    "SyncPartialError",
+    "MediaAttributionError",
+}
+
+
+def eprint(*args: object) -> None:
+    print("[gflow-rotate]", *args, file=sys.stderr, flush=True)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def config_dir() -> Path:
+    override = os.environ.get("GFLOW_ROTATE_CONFIG_DIR")
+    if override:
+        path = Path(override).expanduser()
+    elif os.name == "nt":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        path = Path(base) / APP
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+        path = Path(base) / APP
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+CONFIG_DIR = config_dir()
+CONFIG_PATH = CONFIG_DIR / "config.json"
+STATE_PATH = CONFIG_DIR / "state.json"
+LOG_PATH = CONFIG_DIR / "rotate.log"
+LOCK_DIR = CONFIG_DIR / "locks"
+
+
+def gflow_bin() -> str:
+    explicit = os.environ.get("GFLOW_ROTATE_GFLOW_BIN")
+    if explicit:
+        return explicit
+    found = shutil.which("gflow")
+    if found:
+        return found
+    eprint("gflow não encontrado no PATH. Instale com: uv tool install gflow-cli")
+    sys.exit(2)
+
+
+def run_capture(args: list[str], timeout: float = 60) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            [gflow_bin()] + args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except FileNotFoundError:
+        eprint("gflow não encontrado no PATH. Instale com: uv tool install gflow-cli")
+        sys.exit(2)
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+
+
+def deep_merge(base: dict, extra: dict) -> dict:
+    result = json.loads(json.dumps(base))
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key].update(value)
+        else:
+            result[key] = value
+    return result
+
+
+def read_json_file(path: Path, fallback):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return fallback
+
+
+def write_json_file(path: Path, data) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def auth_list() -> list[dict]:
+    code, out, _ = run_capture(["auth", "list", "--json"], timeout=30)
+    if code != 0:
+        return []
+    text = out.strip()
+    start = text.find("[")
+    if start == -1:
+        return []
+    try:
+        data, _ = json.JSONDecoder().raw_decode(text[start:])
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict)]
+
+
+def discover_profiles(entries: list[dict]) -> list[str]:
+    usable = [item for item in entries if item.get("cookies_present", True)]
+    usable.sort(key=lambda item: (0 if item.get("is_default") else 1, str(item.get("name", ""))))
+    seen = set()
+    result = []
+    for item in usable:
+        name = item.get("name")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        result.append(name)
+    return result
+
+
+def create_config(force: bool = False) -> dict:
+    if CONFIG_PATH.exists() and not force:
+        return load_config()
+    existing = read_json_file(CONFIG_PATH, {}) if CONFIG_PATH.exists() else {}
+    if not isinstance(existing, dict):
+        existing = {}
+    entries = auth_list()
+    profiles = discover_profiles(entries)
+    config = deep_merge(DEFAULT_CONFIG, existing)
+    config["version"] = DEFAULT_CONFIG["version"]
+    config["profiles"] = profiles
+    write_json_file(CONFIG_PATH, config)
+    if force:
+        eprint(f"Perfis recarregados: {', '.join(profiles) if profiles else 'nenhum'}.")
+    else:
+        eprint(f"Config criada em {CONFIG_PATH}")
+        if profiles:
+            eprint(f"Contas na ordem: {', '.join(profiles)}")
+        else:
+            eprint("Nenhuma conta salva ainda.")
+            eprint("Rode: gflow-rotate --setup   (abre o Chrome para fazer o login)")
+    return config
+
+
+def load_config() -> dict:
+    if not CONFIG_PATH.exists():
+        return create_config()
+    raw = read_json_file(CONFIG_PATH, {})
+    if not isinstance(raw, dict):
+        raw = {}
+    config = deep_merge(DEFAULT_CONFIG, raw)
+    if not isinstance(config.get("profiles"), list):
+        config["profiles"] = []
+    config["profiles"] = [str(name) for name in config["profiles"] if str(name).strip()]
+    return config
+
+
+def load_state() -> dict:
+    raw = read_json_file(STATE_PATH, {})
+    if not isinstance(raw, dict):
+        return {"profiles": {}}
+    if not isinstance(raw.get("profiles"), dict):
+        raw["profiles"] = {}
+    return raw
+
+
+def save_state(state: dict) -> None:
+    state["updated_at"] = now_iso()
+    write_json_file(STATE_PATH, state)
+
+
+class FileLock:
+    """Lock simples entre processos, para o estado e para cada perfil."""
+
+    def __init__(self, path: Path, blocking: bool = True):
+        self.path = path
+        self.blocking = blocking
+        self.handle = None
+
+    def acquire(self) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.handle = open(self.path, "a+")
+        try:
+            if os.name == "posix":
+                import fcntl
+
+                flags = fcntl.LOCK_EX | (0 if self.blocking else fcntl.LOCK_NB)
+                fcntl.flock(self.handle.fileno(), flags)
+            elif os.name == "nt":
+                import msvcrt
+
+                self.handle.seek(0)
+                mode = msvcrt.LK_LOCK if self.blocking else msvcrt.LK_NBLCK
+                msvcrt.locking(self.handle.fileno(), mode, 1)
+            return True
+        except (OSError, IOError):
+            if self.handle:
+                self.handle.close()
+                self.handle = None
+            return False
+
+    def release(self) -> None:
+        if not self.handle:
+            return
+        try:
+            if os.name == "posix":
+                import fcntl
+
+                fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
+            elif os.name == "nt":
+                import msvcrt
+
+                self.handle.seek(0)
+                msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        finally:
+            self.handle.close()
+            self.handle = None
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+
+
+def profile_lock(name: str) -> FileLock:
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name)
+    return FileLock(LOCK_DIR / f"{safe}.lock", blocking=False)
+
+
+def profile_cooldown(state: dict, profile: str, kind: str) -> dict | None:
+    record = state.get("profiles", {}).get(profile)
+    if not isinstance(record, dict):
+        return None
+    until = float(record.get("until", 0) or 0)
+    if until <= time.time():
+        return None
+    reason = record.get("reason", "default")
+    # Crédito é conferido na hora. Um bloqueio antigo não pode impedir uma recarga.
+    if reason == "credits":
+        return None
+    return record
+
+
+def mark_cooldown(state: dict, profile: str, reason: str, seconds: int, detail: str) -> None:
+    state.setdefault("profiles", {})[profile] = {
+        "until": time.time() + max(0, seconds),
+        "reason": reason,
+        "detail": detail[:500],
+        "updated_at": now_iso(),
+    }
+    save_state(state)
+
+
+def clear_cooldown(state: dict, profile: str) -> None:
+    record = state.setdefault("profiles", {}).get(profile)
+    if record:
+        record["until"] = 0
+        record["detail"] = ""
+        save_state(state)
+
+
+def log_event(data: dict) -> None:
+    payload = {"ts": now_iso(), **data}
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def last_json(text: str):
+    decoder = json.JSONDecoder()
+    found = None
+    index = 0
+    while index < len(text):
+        start = text.find("{", index)
+        if start == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text[start:])
+            if isinstance(obj, dict):
+                found = obj
+            index = start + end
+        except ValueError:
+            index = start + 1
+    return found
+
+
+def extract_error(stdout: str, stderr: str) -> dict | None:
+    for text in (stdout, stderr):
+        obj = last_json(text)
+        if not isinstance(obj, dict):
+            continue
+        if isinstance(obj.get("error"), dict):
+            return obj["error"]
+        if obj.get("status") in ("fail", "error"):
+            return obj
+        if obj.get("charged") in ("no", "maybe", "yes") and obj.get("next_action"):
+            return obj
+    return None
+
+
+def terminate_process(proc: subprocess.Popen) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            return
+        try:
+            proc.wait(timeout=8)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    else:
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True,
+        )
+
+
+def run_gflow(cmd: list[str], timeout: float):
+    """Roda o gflow mostrando a saída ao vivo e guardando uma cópia para ler o JSON."""
+    started = time.time()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=(os.name == "posix"),
+        )
+    except FileNotFoundError:
+        eprint("gflow não encontrado no PATH. Instale com: uv tool install gflow-cli")
+        sys.exit(2)
+
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+
+    def pump(stream, sink, chunks):
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                try:
+                    sink.write(chunk)
+                    sink.flush()
+                except (BrokenPipeError, OSError):
+                    pass
+                chunks.append(chunk)
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    out_thread = threading.Thread(
+        target=pump, args=(proc.stdout, sys.stdout, stdout_chunks), daemon=True
+    )
+    err_thread = threading.Thread(
+        target=pump, args=(proc.stderr, sys.stderr, stderr_chunks), daemon=True
+    )
+    out_thread.start()
+    err_thread.start()
+
+    timed_out = False
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        terminate_process(proc)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        code = 124
+    except KeyboardInterrupt:
+        terminate_process(proc)
+        raise
+
+    out_thread.join(timeout=5)
+    err_thread.join(timeout=5)
+    return (
+        code,
+        "".join(stdout_chunks),
+        "".join(stderr_chunks),
+        timed_out,
+        time.time() - started,
+    )
+
+
+def classify(argv: list[str]) -> tuple[str, str, list[str]]:
+    """Devolve (tipo, grupo, resto). Tipo: image, video ou other."""
+    index = None
+    for i, token in enumerate(argv):
+        if token in TOP_LEVEL:
+            index = i
+            break
+    if index is None:
+        return "other", "", []
+    group = argv[index]
+    rest = argv[index + 1:]
+    if group == "image":
+        sub = next((token for token in rest if not token.startswith("-")), "")
+        if sub in ("t2i", "i2i", "gen", "generate"):
+            return "image", group, rest
+        return "other", group, rest
+    if group == "video":
+        sub = next((token for token in rest if not token.startswith("-")), "")
+        if sub in VIDEO_GENERATION:
+            return "video", group, rest
+        return "other", group, rest
+    return "other", group, rest
+
+
+def has_flag(argv: list[str], flag: str) -> bool:
+    return any(token == flag or token.startswith(flag + "=") for token in argv)
+
+
+def sticky_reason(argv: list[str]) -> str | None:
+    if has_flag(argv, "--project"):
+        return "--project"
+    if has_flag(argv, "--reference-entity") or has_flag(argv, "--reference-entity-name"):
+        return "personagem do Flow"
+    return None
+
+
+def passthrough(argv: list[str]) -> int:
+    cmd = [gflow_bin()] + argv
+    if os.name == "posix":
+        try:
+            os.execv(cmd[0], cmd)
+        except OSError as exc:
+            eprint(f"não consegui executar o gflow: {exc}")
+            return 2
+    return subprocess.call(cmd)
+
+
+def preflight_auth(profile: str) -> tuple[bool, str]:
+    code, out, err = run_capture(["auth", "status", "--profile", profile], timeout=90)
+    if code == 0:
+        return True, ""
+    combined = (err or "") + "\n" + (out or "")
+    parsed = last_json(combined)
+    if isinstance(parsed, dict):
+        detail = (
+            parsed.get("error")
+            or parsed.get("detail")
+            or parsed.get("event")
+            or parsed.get("remediation_hint")
+            or f"exit {code}"
+        )
+        return False, str(detail)
+    lines = [line for line in combined.strip().splitlines() if line.strip()]
+    return False, lines[-1] if lines else f"exit {code}"
+
+
+def profile_credits(profile: str) -> int | None:
+    code, out, err = run_capture(
+        ["credits", "user", "--profile", profile, "--json"], timeout=150
+    )
+    if code != 0:
+        return None
+    data = last_json(out)
+    if not isinstance(data, dict):
+        return None
+    value = data.get("credits")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def decide(kind: str, code: int, envelope: dict | None, timed_out: bool) -> str:
+    """Devolve rotate ou stop."""
+    if timed_out:
+        # Imagem é de graça: pode tentar outra conta. Vídeo pode ter sido cobrado.
+        return "rotate" if kind == "image" else "stop"
+
+    if envelope:
+        cls = str(envelope.get("class") or "")
+        charged = str(envelope.get("charged") or "")
+        action = str(envelope.get("next_action") or "")
+        if cls in FATAL_CLASSES:
+            return "stop"
+        if cls in RECONCILE_CLASSES or action in ("reconcile", "consent", "fix_input", "none"):
+            return "stop"
+        if kind == "video":
+            if charged == "no" and (
+                action in ("retry", "retry_after", "reauth", "wait")
+                or cls in ROTATE_CLASSES
+            ):
+                return "rotate"
+            return "stop"
+        if action in ("retry", "retry_after", "reauth", "wait") or cls in ROTATE_CLASSES:
+            return "rotate"
+        return "stop"
+
+    if kind == "image":
+        return "rotate" if code in IMAGE_ROTATE_CODES else "stop"
+    if kind == "video":
+        return "rotate" if code in VIDEO_ROTATE_CODES else "stop"
+    return "stop"
+
+
+def cooldown_for(envelope: dict | None, code: int, config: dict) -> tuple[str, int]:
+    cls = str(envelope.get("class") or "") if envelope else ""
+    if cls in ("InsufficientCreditsError", "ProviderCreditsError"):
+        reason = "credits"
+    elif cls == "RateLimitError":
+        reason = "rate_limit"
+    elif cls == "WafRejectionError":
+        reason = "waf"
+    elif cls in ("AuthExpiredError", "AuthMissingError", "FlowAccountChooserError"):
+        reason = "auth"
+    elif cls == "ProfileLockedError":
+        reason = "locked"
+    elif code in (3, 8, 38):
+        reason = "auth"
+    elif code == 10:
+        reason = "waf"
+    elif code == 4:
+        reason = "rate_limit"
+    elif code == 37:
+        reason = "credits"
+    elif code == 11:
+        reason = "locked"
+    else:
+        reason = "default"
+    return reason, int(config.get("cooldowns", {}).get(reason, 900))
+
+
+def summary_error(envelope: dict | None, code: int, timed_out: bool) -> str:
+    if timed_out:
+        return "tempo esgotado"
+    if envelope:
+        cls = envelope.get("class") or envelope.get("title") or "erro"
+        detail = envelope.get("detail") or ""
+        return f"{cls}: {detail}".strip(": ")
+    return f"exit {code}"
+
+
+def run_rotating(argv: list[str], config: dict) -> int:
+    kind, group, rest = classify(argv)
+
+    # Comandos que não geram mídia paga passam direto, sem troca de perfil.
+    if kind == "other":
+        return passthrough(argv)
+
+    if has_flag(argv, "--profile"):
+        eprint("perfil escolhido na mão, então não vou trocar de conta.")
+        return passthrough(argv)
+
+    sticky = sticky_reason(argv)
+    if sticky:
+        eprint(
+            f"comando usa {sticky}. Não vou trocar de conta, porque isso existe só em uma conta."
+        )
+        return passthrough(argv)
+
+    profiles = config.get("profiles") or []
+    if not profiles:
+        eprint("nenhuma conta configurada.")
+        eprint("rode: gflow-rotate --setup   (abre o Chrome para fazer o login)")
+        return 2
+
+    state = load_state()
+    min_credits = int(os.environ.get("GFLOW_ROTATE_MIN_CREDITS", config.get("min_credits", 1)))
+    preflight = config.get("preflight", True) and os.environ.get(
+        "GFLOW_ROTATE_NO_PREFLIGHT", ""
+    ) not in ("1", "true", "yes")
+    timeouts = config.get("timeouts", {})
+    timeout = float(
+        os.environ.get("GFLOW_ROTATE_TIMEOUT")
+        or timeouts.get(kind, timeouts.get("other", 900))
+    )
+
+    entries = auth_list()
+    account_of = {}
+    for entry in entries:
+        name = entry.get("name")
+        if name:
+            account_of[name] = entry.get("google_account") or f"perfil:{name}"
+
+    auth_checked: dict[str, bool] = {}
+    credits_checked: dict[str, int | None] = {}
+    exhausted_accounts: set[str] = set()
+    last_code = None
+    last_envelope = None
+
+    for position, profile in enumerate(profiles, start=1):
+        account = account_of.get(profile, f"perfil:{profile}")
+        if account in exhausted_accounts:
+            eprint(f"{profile} usa a mesma conta de uma que já falhou. Pulando.")
+            continue
+
+        record = profile_cooldown(state, profile, kind)
+        if record:
+            remaining = int(max(0, float(record.get("until", 0)) - time.time()) // 60)
+            eprint(
+                f"{profile} em espera por {remaining} min ({record.get('reason', 'falha')}). Pulando."
+            )
+            continue
+
+        lock = profile_lock(profile)
+        if not lock.acquire():
+            eprint(f"{profile} está em uso por outro processo. Pulando.")
+            last_code = last_code or 11
+            continue
+
+        try:
+            if preflight:
+                ok = auth_checked.get(profile)
+                if ok is None:
+                    ok, detail = preflight_auth(profile)
+                    auth_checked[profile] = ok
+                    if not ok:
+                        eprint(f"{profile} sem sessão válida ({detail}). Pulando.")
+                        eprint(f"resolva com: gflow-rotate --login {profile}")
+                        mark_cooldown(state, profile, "auth", int(config["cooldowns"].get("auth", 1800)), detail)
+                        last_code = last_code or 8
+                        continue
+
+            if kind == "video" and preflight:
+                if account in credits_checked:
+                    balance = credits_checked[account]
+                else:
+                    balance = profile_credits(profile)
+                    credits_checked[account] = balance
+                if balance is not None and balance < min_credits:
+                    eprint(f"{profile} com saldo {balance}. Pulando.")
+                    exhausted_accounts.add(account)
+                    last_code = last_code or 37
+                    continue
+
+            eprint(f"tentando {profile} ({position}/{len(profiles)})...")
+            cmd = [gflow_bin()] + argv + ["--profile", profile]
+            code, stdout, stderr, timed_out, elapsed = run_gflow(cmd, timeout)
+            envelope = None if code == 0 else extract_error(stdout, stderr)
+            last_code = code
+            last_envelope = envelope
+
+            log_event(
+                {
+                    "event": "attempt",
+                    "profile": profile,
+                    "kind": kind,
+                    "exit": code,
+                    "timed_out": timed_out,
+                    "seconds": round(elapsed, 1),
+                    "error_class": (envelope or {}).get("class"),
+                }
+            )
+
+            if code == 0:
+                clear_cooldown(state, profile)
+                account = account_of.get(profile, f"perfil:{profile}")
+                for sibling in profiles:
+                    if sibling == profile:
+                        continue
+                    if account_of.get(sibling, f"perfil:{sibling}") != account:
+                        continue
+                    record = state.get("profiles", {}).get(sibling)
+                    if record and record.get("reason") == "credits":
+                        clear_cooldown(state, sibling)
+                eprint(f"pronto em {profile} ({elapsed:.0f}s).")
+                return 0
+
+            if code == 80:
+                # Imagens parciais são resultado utilizável; não repetir.
+                eprint(f"parcial em {profile}: algumas imagens foram salvas.")
+                return code
+
+            decision = decide(kind, code, envelope, timed_out)
+            reason_text = summary_error(envelope, code, timed_out)
+
+            if decision == "stop":
+                if timed_out and kind == "video":
+                    eprint(
+                        "vídeo passou do tempo e eu não sei se foi cobrado. "
+                        "Confira o projeto no Flow antes de rodar de novo."
+                    )
+                else:
+                    eprint(f"{profile} falhou ({reason_text}). Não vale repetir em outra conta.")
+                log_event(
+                    {
+                        "event": "stop",
+                        "profile": profile,
+                        "kind": kind,
+                        "exit": code,
+                        "error_class": (envelope or {}).get("class"),
+                        "reason": reason_text,
+                    }
+                )
+                return code
+
+            reason, cooldown = cooldown_for(envelope, code, config)
+            if reason == "credits":
+                exhausted_accounts.add(account)
+                eprint(f"{profile} sem saldo ({reason_text}). Trocando de conta.")
+                continue
+            mark_cooldown(state, profile, reason, cooldown, reason_text)
+            eprint(f"{profile} falhou ({reason_text}). Trocando de conta.")
+        finally:
+            lock.release()
+
+    eprint("todas as contas configuradas falharam ou estão em espera.")
+    eprint("veja o estado com: gflow-rotate --status   e limpe com: gflow-rotate --reset")
+    if last_code in (3, 8, 38):
+        eprint("para arrumar a sessão: gflow-rotate --login NOME")
+    elif last_code == 37 and kind == "video":
+        eprint("nenhuma conta tinha saldo suficiente para este pedido.")
+    if last_envelope:
+        eprint(f"último erro: {summary_error(last_envelope, last_code, False)}")
+    return last_code or 1
+
+
+def add_profile_to_config(name: str) -> dict:
+    config = load_config()
+    if name not in config["profiles"]:
+        config["profiles"].append(name)
+        write_json_file(CONFIG_PATH, config)
+        eprint(f"{name} entrou na lista de contas.")
+    return config
+
+
+def prompt_line(text: str) -> str | None:
+    try:
+        return input(text).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+
+
+def login_profile(name: str | None) -> int:
+    if not name:
+        eprint("diga o nome do perfil. Exemplo: gflow-rotate --login conta1")
+        return 2
+    name = name.strip()
+    if not name:
+        eprint("nome de perfil vazio.")
+        return 2
+    if name.startswith("-") or "\n" in name or "\r" in name:
+        eprint("nome de perfil inválido. Não comece com - e não use quebra de linha.")
+        return 2
+
+    print(f"Vou abrir o Chrome para você entrar na conta do perfil {name}.", flush=True)
+    print("A senha e o código ficam só no Chrome. O gflow-rotate não vê nada disso.", flush=True)
+    code = subprocess.call(
+        [gflow_bin(), "auth", "login", "--browser", "chrome", "--profile", name]
+    )
+    if code != 0:
+        eprint(f"o login terminou com erro (exit {code}). Nada foi salvo.")
+        return code
+
+    add_profile_to_config(name)
+
+    ok, detail = preflight_auth(name)
+    if not ok:
+        eprint(f"o login foi salvo, mas a sessão não verificou: {detail}")
+        eprint(f"confira com: gflow-rotate --status")
+        eprint(f"se precisar, repita: gflow-rotate --login {name}")
+        return 1
+
+    print(f"Perfil {name} pronto e salvo na lista.")
+    return 0
+
+
+def next_default_name(existing: set[str]) -> str:
+    index = 1
+    while f"conta{index}" in existing:
+        index += 1
+    return f"conta{index}"
+
+
+def setup_accounts() -> int:
+    if not sys.stdin.isatty():
+        print("Este comando precisa de um terminal interativo.")
+        print("Para adicionar uma conta direto, rode: gflow-rotate --login conta1")
+        return 2
+
+    config = load_config()
+    entries = auth_list()
+    existing = {entry.get("name") for entry in entries if entry.get("name")}
+    if existing:
+        print("Perfis que o gflow já tem salvo:")
+        for entry in entries:
+            name = entry.get("name", "?")
+            email = entry.get("google_account") or "sem conta identificada"
+            print(f"  - {name}: {email}")
+        print()
+
+    print("Vou cadastrar as contas que o gflow vai usar, uma de cada vez.")
+    print("Para cada conta, o Chrome abre e você faz o login. Depois eu confiro a sessão.")
+    print()
+
+    added = 0
+    while True:
+        suggestion = next_default_name(existing)
+        raw = prompt_line(f"Nome do perfil [{suggestion}]: ")
+        if raw is None:
+            print("Cancelado.")
+            return 1
+        name = raw or suggestion
+        existing.add(name)
+        code = login_profile(name)
+        if code == 0:
+            added += 1
+            existing.add(name)
+        again = prompt_line("Adicionar outra conta? [s/N]: ")
+        if again is None or again.lower() not in ("s", "sim", "y", "yes"):
+            break
+
+    print()
+    if added:
+        print(f"{added} conta(s) pronta(s).")
+        print("Confira com: gflow-rotate --status")
+    else:
+        print("Nenhuma conta nova entrou.")
+    return 0
+
+
+def print_help() -> None:
+    print(
+        f"""gflow-rotate {VERSION}
+
+Roda o gflow e troca de conta sozinho quando o saldo acaba, quando a sessão
+cai ou quando uma imagem/vídeo trava. Repassa todos os argumentos para o gflow.
+
+USO
+  gflow-rotate image t2i "praia ao amanhecer" --aspect 9:16 --json
+  gflow-rotate video t2v "..." --duration 8 --max-credits 30 --json
+
+GESTÃO DE CONTAS
+  gflow-rotate --setup             guia para logar uma ou mais contas no Chrome
+  gflow-rotate --login nome        loga uma conta nova e já inclui na lista
+  gflow-rotate --status            mostra perfis, contas, saldo e esperas
+  gflow-rotate --reset [perfil]    limpa as esperas
+  gflow-rotate --reload-profiles   refaz a lista a partir dos perfis do gflow
+  gflow-rotate --profiles          mostra a ordem atual
+  gflow-rotate --help              esta ajuda
+
+REGRAS
+  - Créditos são por conta Google. Vários perfis do mesmo Gmail dividem o saldo.
+  - Imagem não gasta crédito, gasta cota diária. Vídeo gasta crédito.
+  - Com --profile na mão, ou com --project/personagem, ele não troca de conta.
+  - Em vídeo, se o tempo estourar, ele para e avisa: pode ter sido cobrado.
+
+CONFIGURAÇÃO
+  {CONFIG_PATH}
+  Variáveis: GFLOW_ROTATE_CONFIG_DIR, GFLOW_ROTATE_TIMEOUT,
+  GFLOW_ROTATE_MIN_CREDITS, GFLOW_ROTATE_NO_PREFLIGHT
+"""
+    )
+
+
+def print_profiles(config: dict) -> None:
+    profiles = config.get("profiles") or []
+    if not profiles:
+        print("Nenhum perfil configurado.")
+        return
+    for index, name in enumerate(profiles, start=1):
+        print(f"{index}. {name}")
+    print(f"\nConfig: {CONFIG_PATH}")
+
+
+def print_status(config: dict, fast: bool = False) -> int:
+    entries = auth_list()
+    entry_by_name = {entry.get("name"): entry for entry in entries}
+    configured = config.get("profiles") or []
+    state = load_state()
+
+    print(f"gflow-rotate {VERSION}")
+    print(f"Config: {CONFIG_PATH}")
+    print(f"gflow:  {gflow_bin()}")
+
+    if not fast:
+        eprint("consultando sessão e saldo de cada perfil...")
+
+    rows = []
+    details = []
+    accounts: dict[str, list[str]] = {}
+    credit_cache: dict[str, int | None] = {}
+    for index, name in enumerate(configured, start=1):
+        entry = entry_by_name.get(name, {})
+        account = entry.get("google_account") or ""
+        if account:
+            accounts.setdefault(account, []).append(name)
+
+        auth_ok = True
+        auth_detail = ""
+        if fast:
+            status = "não visto"
+        else:
+            auth_ok, auth_detail = preflight_auth(name)
+            status = "ok" if auth_ok else "falhou"
+            if not auth_ok and auth_detail:
+                details.append((name, auth_detail))
+
+        balance_text = "-"
+        if not fast:
+            account_key = account or f"perfil:{name}"
+            if account_key in credit_cache:
+                balance = credit_cache[account_key]
+            else:
+                balance = profile_credits(name)
+                credit_cache[account_key] = balance
+            balance_text = "?" if balance is None else str(balance)
+
+        cooldown = profile_cooldown(state, name, "video")
+        wait_text = ""
+        if cooldown:
+            minutes = int(max(0, float(cooldown.get("until", 0)) - time.time()) // 60) + 1
+            reason = cooldown.get("reason", "falha")
+            if reason == "credits":
+                reason = "sem crédito, só vídeo"
+            wait_text = f"espera {minutes} min ({reason})"
+
+        rows.append(
+            (index, name, account or "(sem conta)", status, balance_text, wait_text)
+        )
+
+    print("\nPerfis na ordem de uso:")
+    print(f"{'#':>2}  {'perfil':<20} {'conta':<34} {'sessão':<10} {'créditos':>8}  espera")
+    for index, name, account, status, balance, wait_text in rows:
+        print(f"{index:>2}  {name:<20} {account:<34} {status:<10} {balance:>8}  {wait_text}")
+
+    if details:
+        print("\nSessões que falharam:")
+        for name, detail in details:
+            print(f"  {name}: {detail[:160]}")
+        print("  Resolva com: gflow-rotate --login NOME")
+
+    shared = {account: names for account, names in accounts.items() if len(names) > 1}
+    if shared:
+        print("\nAviso: estes perfis usam a mesma conta Google e dividem os créditos:")
+        for account, names in shared.items():
+            print(f"  {account}: {', '.join(names)}")
+
+    available = [entry.get("name") for entry in entries if entry.get("name")]
+    missing = [name for name in available if name not in configured]
+    if missing:
+        print(f"\nPerfis do gflow fora da lista: {', '.join(missing)}")
+        print("Use gflow-rotate --reload-profiles para incluir.")
+
+    print("\nCréditos só valem para vídeo. Imagem usa cota diária do modelo.")
+    return 0
+
+
+def reset_state(profile: str | None) -> int:
+    if not STATE_PATH.exists():
+        print("Nada para limpar.")
+        return 0
+    if not profile:
+        save_state({"profiles": {}})
+        print("Esperas limpas para todos os perfis.")
+        return 0
+    state = load_state()
+    if profile in state.get("profiles", {}):
+        clear_cooldown(state, profile)
+        print(f"Espera limpa para {profile}.")
+    else:
+        print(f"{profile} não tinha espera registrada.")
+    return 0
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+    argv = sys.argv[1:]
+
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print_help()
+        return 0
+    if argv[0] in ("-V", "--version"):
+        print(VERSION)
+        return 0
+
+    if argv[0] == "--setup":
+        return setup_accounts()
+    if argv[0] in ("--login", "--add-account"):
+        name = argv[1] if len(argv) > 1 else None
+        if not name and sys.stdin.isatty():
+            name = prompt_line("Nome do perfil (exemplo: conta1): ")
+        return login_profile(name)
+    if argv[0] == "--profiles":
+        print_profiles(load_config())
+        return 0
+    if argv[0] == "--reload-profiles":
+        create_config(force=True)
+        return 0
+    if argv[0] == "--status":
+        fast = "--fast" in argv[1:]
+        return print_status(load_config(), fast=fast)
+    if argv[0] == "--reset":
+        return reset_state(argv[1] if len(argv) > 1 else None)
+
+    if argv[0] == "--":
+        argv = argv[1:]
+    if not argv:
+        print_help()
+        return 0
+
+    config = load_config()
+    return run_rotating(argv, config)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        eprint("interrompido.")
+        sys.exit(130)

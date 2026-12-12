@@ -11,6 +11,25 @@ if ! command -v gflow >/dev/null 2>&1; then
   exit 1
 fi
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Erro: o python3 não está instalado."
+  echo "O gflow-rotate precisa do Python 3. No macOS, instale as Command Line Tools com: xcode-select --install"
+  exit 1
+fi
+
+# Instala o gflow-rotate ao lado do gflow quando a pasta permite,
+# assim ele já cai no mesmo PATH que o gflow usa.
+GFLOW_BIN="$(command -v gflow)"
+GFLOW_DIR="$(cd "$(dirname "$GFLOW_BIN")" && pwd)"
+if [ -w "$GFLOW_DIR" ]; then
+  BIN_DIR="$GFLOW_DIR"
+else
+  BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+fi
+mkdir -p "$BIN_DIR"
+cp "$REPO_DIR/bin/gflow-rotate" "$BIN_DIR/gflow-rotate"
+chmod 755 "$BIN_DIR/gflow-rotate"
+
 # Pasta de Downloads da pessoa. No Linux, respeita o XDG.
 if command -v xdg-user-dir >/dev/null 2>&1; then
   DOWNLOADS="$(xdg-user-dir DOWNLOAD)"
@@ -75,9 +94,17 @@ cp "$REPO_DIR/opencode/agents/gflow.md" "$AGENT_FILE"
 echo
 echo "Pronto."
 echo "Agente instalado em: $AGENT_FILE"
+echo "Troca de contas instalada em: $BIN_DIR/gflow-rotate"
 echo "Saída configurada em: $OUT_DIR"
 echo
-echo "Agora faça o login uma vez, no terminal:"
-echo "  gflow auth login --browser chrome"
+if ! printf '%s' ":$PATH:" | grep -q ":$BIN_DIR:"; then
+  echo "Atenção: $BIN_DIR não está no PATH deste terminal."
+  echo 'Adicione esta linha no seu ~/.zshrc ou ~/.bashrc:'
+  echo "  export PATH=\"$BIN_DIR:\$PATH\""
+  echo "Depois feche e abra o terminal."
+  echo
+fi
+echo "Agora cadastre uma ou mais contas, no terminal:"
+echo "  gflow-rotate --setup"
 echo
 echo "Depois abra o OpenCode e digite: gflow"
